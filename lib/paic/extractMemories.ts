@@ -73,8 +73,7 @@ function buildCandidate(
   id: string,
   source: CandidateSource
 ): MemoryCandidate {
-  const category = detectCategory(sentence);
-  const confidence = detectConfidence(sentence);
+  const { category, confidence, reason } = classify(sentence);
 
   return {
     id,
@@ -83,10 +82,127 @@ function buildCandidate(
     content: sentence,
     category,
     confidence,
-    reason: generateReason(sentence, category),
+    reason,
     shouldPersist: confidence >= 0.70,
     status: "pending",
   };
+}
+
+interface Classification {
+  category: CandidateCategory;
+  confidence: number;
+  reason: string;
+}
+
+// Cada frase se clasifica con las reglas de su idioma.
+function classify(sentence: string): Classification {
+  if (detectLanguage(sentence) === "es") {
+    return classifySpanish(sentence);
+  }
+  // Inglés: las reglas originales, sin cambios (las protegen los tests de §12.3).
+  const category = detectCategory(sentence);
+  return {
+    category,
+    confidence: detectConfidence(sentence),
+    reason: generateReason(sentence, category),
+  };
+}
+
+// --- Idioma de cada frase ---
+
+export type SentenceLanguage = "en" | "es";
+
+// Palabras muy frecuentes que casi solo aparecen en un idioma.
+// ("me", "a" y "no" existen en los dos, por eso no están).
+const SPANISH_WORDS = new Set([
+  "el", "la", "los", "las", "de", "del", "que", "y", "en", "un", "una", "es",
+  "soy", "estoy", "mi", "mis", "yo", "con", "para", "por", "se", "lo", "al",
+  "como", "muy", "pero", "tengo", "quiero", "prefiero", "trabajo", "estudio",
+  "llamo", "nombre", "hola", "vivo", "planeo", "gusta", "gustan", "meta",
+]);
+const ENGLISH_WORDS = new Set([
+  "the", "an", "and", "of", "to", "in", "is", "i", "am", "i'm", "my", "with",
+  "for", "on", "that", "it", "prefer", "want", "work", "study", "name",
+  "building", "you", "are", "plan",
+]);
+
+// Heurística sencilla: cuenta palabras típicas de cada idioma. Las letras y
+// signos propios del español (á, ñ, ¿, ¡…) suman a favor del español.
+// Si hay empate, inglés: así las frases que ya funcionaban no cambian.
+export function detectLanguage(sentence: string): SentenceLanguage {
+  const lower = sentence.toLowerCase();
+  const words = lower.split(/[^a-z'áéíóúüñ]+/).filter(Boolean);
+
+  let spanish = /[áéíóúüñ¿¡]/.test(lower) ? 2 : 0;
+  let english = 0;
+  for (const word of words) {
+    if (SPANISH_WORDS.has(word)) spanish++;
+    if (ENGLISH_WORDS.has(word)) english++;
+  }
+  return spanish > english ? "es" : "en";
+}
+
+// --- Reglas en español ---
+//
+// Se comparan sin acentos y en minúsculas ("programación" → "programacion"),
+// así da igual cómo esté escrita la frase. Se aplica la PRIMERA regla que
+// coincide, así que el orden importa: "Planeo lanzar el MVP" es un proyecto
+// antes que una meta.
+
+const REASONS = {
+  explicit: "Explicit statement made by the user.",
+  project: "User explicitly describes an ongoing project.",
+  preference: "User explicitly describes a preference.",
+  goal: "User explicitly describes a goal or intention.",
+  skill: "User explicitly describes a skill.",
+};
+
+interface Rule extends Classification {
+  pattern: RegExp;
+}
+
+const SPANISH_RULES: Rule[] = [
+  { category: "identity", confidence: 0.95, reason: REASONS.explicit, pattern: /\b(me llamo|mi nombre es)\b/ },
+  {
+    category: "project",
+    confidence: 0.9,
+    reason: REASONS.project,
+    pattern: /\b(estoy (construyendo|creando|desarrollando|haciendo)|mi proyecto|proyecto|startup|emprendimiento|mvp)\b/,
+  },
+  { category: "preference", confidence: 0.85, reason: REASONS.preference, pattern: /\b(prefiero|me gustan?|me encantan?)\b/ },
+  { category: "goal", confidence: 0.85, reason: REASONS.goal, pattern: /\b(quiero|planeo|pienso|voy a|mi (meta|objetivo|sueno))\b/ },
+  {
+    category: "identity",
+    confidence: 0.9,
+    reason: REASONS.explicit,
+    pattern: /\b(soy|estudio|trabajo (como|en|de)|vivo en)\b/,
+  },
+  {
+    category: "skill",
+    confidence: 0.85,
+    reason: REASONS.skill,
+    pattern: /\b(programo|domino|se (programar|usar)|tengo experiencia (en|con))\b/,
+  },
+  {
+    category: "skill",
+    confidence: 0.6,
+    reason: "Potential skill memory detected from the text.",
+    pattern: /\b(typescript|javascript|react|next\.?js|python|programacion)\b/,
+  },
+];
+
+function classifySpanish(sentence: string): Classification {
+  const text = stripAccents(sentence.toLowerCase());
+  const rule = SPANISH_RULES.find(({ pattern }) => pattern.test(text));
+  if (rule) {
+    return { category: rule.category, confidence: rule.confidence, reason: rule.reason };
+  }
+  return { category: "other", confidence: 0.6, reason: "Potential other memory detected from the text." };
+}
+
+// "programación" → "programacion", "sueño" → "sueno".
+function stripAccents(text: string): string {
+  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 }
 
 function detectCategory(
