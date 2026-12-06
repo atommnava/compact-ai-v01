@@ -5,8 +5,8 @@ import type { Conversation, ConversationMessage } from "@/lib/paic/conversation"
 // Lee el archivo conversations.json de la exportación de datos de ChatGPT
 // (Settings → Data controls → Export data) y lo convierte en Conversation[].
 //
-// ⚠️ Formato POR VERIFICAR con un export real. OpenAI no publica una
-// especificación de este archivo; esta versión sigue el formato conocido:
+// Formato verificado con un export real (diciembre de 2026). OpenAI no publica
+// una especificación, así que puede cambiar: todo se lee con cuidado.
 //
 //   [
 //     {
@@ -16,22 +16,27 @@ import type { Conversation, ConversationMessage } from "@/lib/paic/conversation"
 //       "update_time": 1732700300.456,
 //       "default_model_slug": "gpt-4o",
 //       "current_node": "<id del último nodo visible>",
+//       "is_do_not_remember": false | true | null,   ← "no recordar" → no se importa
 //       "mapping": {
 //         "<nodo>": {
 //           "id": "<nodo>",
-//           "parent": "<nodo padre>" | null,
-//           "children": ["<nodo>", …],
+//           "parent": "<nodo padre>" | null,      ← exports antiguos traían también "children"
 //           "message": {
 //             "id": "…",
 //             "author": { "role": "user" | "assistant" | "system" | "tool" },
 //             "create_time": 1732700001.5 | null,
-//             "content": { "content_type": "text", "parts": ["…"] },
+//             "content": { "content_type": "text" | "multimodal_text", "parts": ["…"] },
+//                         // también "thoughts" y "reasoning_recap" (razonamiento
+//                         // interno del asistente): se saltan
 //             "metadata": { "is_visually_hidden_from_conversation": true? }
 //           } | null
 //         }
 //       }
 //     }
 //   ]
+//
+// En exports grandes, conversations.json llega dividido en varios archivos: ver
+// chatGPTConversationFiles e importChatGPTExportShards más abajo.
 //
 // Cada conversación es un ÁRBOL: si editas un mensaje o regeneras una respuesta,
 // la versión anterior queda como otra rama. La conversación que ves en ChatGPT es
@@ -49,6 +54,9 @@ export interface ChatGPTImportStats {
   // Mensajes del camino visible que no se importaron (ocultos, de herramientas,
   // sin texto, como imágenes o archivos).
   skippedMessages: number;
+  // Conversaciones que la persona marcó en ChatGPT como "no recordar"
+  // (is_do_not_remember). No se importan: PAIC respeta esa decisión.
+  doNotRememberConversations: number;
 }
 
 export interface ChatGPTImportResult {
@@ -78,6 +86,7 @@ export function importChatGPTExport(input: string | unknown): ChatGPTImportResul
     userMessages: 0,
     assistantMessages: 0,
     skippedMessages: 0,
+    doNotRememberConversations: 0,
   };
 
   parsed.forEach((raw, index) => {
@@ -89,6 +98,67 @@ export function importChatGPTExport(input: string | unknown): ChatGPTImportResul
   });
 
   return { conversations, stats, warnings };
+}
+
+// --- Exports divididos en varios archivos ---
+//
+// export_manifest.json describe cada archivo lógico del export. En exportaciones
+// grandes, conversations.json llega "sharded" (dividido) en varios archivos:
+//
+//   { "logical_files": { "conversations.json": { "sharded": true, "files": ["…", "…"] } } }
+
+// Nombres de los archivos que forman conversations.json, según el manifiesto.
+// Solo acepta nombres de archivo simples terminados en .json: quien los use va a
+// leerlos del disco, así que nunca se devuelve una ruta ("../", "/etc/…").
+// Si el manifiesto no existe o no se entiende: ["conversations.json"].
+export function chatGPTConversationFiles(manifest: unknown): string[] {
+  const logical = isRecord(manifest) && isRecord(manifest.logical_files)
+    ? manifest.logical_files["conversations.json"]
+    : undefined;
+  const files = isRecord(logical) && Array.isArray(logical.files) ? logical.files : [];
+  const safe = files.filter(
+    (file): file is string => typeof file === "string" && /^[A-Za-z0-9_-][A-Za-z0-9._-]*\.json$/.test(file) && !file.includes("..")
+  );
+  return safe.length > 0 ? safe : ["conversations.json"];
+}
+
+// Importa todas las partes de un conversations.json dividido como si fueran un
+// solo archivo. Si una conversación aparece en dos partes, se queda la primera y
+// se avisa. Las repeticiones se quitan ANTES de importar, para que las
+// estadísticas no cuenten dos veces la misma conversación.
+export function importChatGPTExportShards(shards: (string | unknown)[]): ChatGPTImportResult {
+  const merged: unknown[] = [];
+  const duplicates: string[] = [];
+  const seen = new Set<string>();
+
+  shards.forEach((shard, index) => {
+    let parsed: unknown = shard;
+    if (typeof shard === "string") {
+      try {
+        parsed = JSON.parse(shard);
+      } catch {
+        throw new Error(`Invalid JSON format in part ${index + 1}...`);
+      }
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error(`Invalid ChatGPT export: part ${index + 1} must contain an array of conversations.`);
+    }
+
+    for (const raw of parsed) {
+      const id = isRecord(raw) ? stringOr(raw.conversation_id) ?? stringOr(raw.id) : undefined;
+      if (id && seen.has(id)) {
+        duplicates.push(`Part ${index + 1}: conversation ${id} was already imported from another part; skipped.`);
+        continue;
+      }
+      if (id) {
+        seen.add(id);
+      }
+      merged.push(raw);
+    }
+  });
+
+  const result = importChatGPTExport(merged);
+  return { ...result, warnings: [...duplicates, ...result.warnings] };
 }
 
 function readConversation(
@@ -105,6 +175,13 @@ function readConversation(
   const id = stringOr(raw.conversation_id) ?? stringOr(raw.id);
   if (!id) {
     warnings.push(`Conversation #${index + 1}: skipped, it has no id.`);
+    return undefined;
+  }
+
+  // La persona pidió a ChatGPT que no recordara esta conversación: no se importa
+  // (ni se extraen memorias de ella). No es un error, así que solo se cuenta.
+  if (raw.is_do_not_remember === true) {
+    stats.doNotRememberConversations++;
     return undefined;
   }
 
@@ -180,22 +257,35 @@ function visiblePath(
 }
 
 // Desde la raíz, baja siempre por el primer hijo hasta una hoja.
+// Los hijos se calculan a partir de `parent`: los exports actuales de ChatGPT ya
+// no incluyen el campo `children` (verificado con un export real, dic. 2026).
 function findLastLeaf(mapping: Record<string, unknown>): string | undefined {
+  const children = childrenByParent(mapping);
   const root = Object.entries(mapping).find(([, node]) => isRecord(node) && !node.parent)?.[0];
   let nodeId = root;
   const visited = new Set<string>();
 
   while (nodeId && !visited.has(nodeId)) {
     visited.add(nodeId);
-    const node = mapping[nodeId];
-    const children = isRecord(node) && Array.isArray(node.children) ? node.children : [];
-    const next = children.find((child): child is string => typeof child === "string" && isRecord(mapping[child]));
+    const next = children.get(nodeId)?.[0];
     if (!next) {
       return nodeId;
     }
     nodeId = next;
   }
   return nodeId;
+}
+
+// id del padre → ids de sus hijos, en el orden en que aparecen en el archivo.
+function childrenByParent(mapping: Record<string, unknown>): Map<string, string[]> {
+  const index = new Map<string, string[]>();
+  for (const [id, node] of Object.entries(mapping)) {
+    const parent = isRecord(node) ? stringOr(node.parent) : undefined;
+    if (parent) {
+      index.set(parent, [...(index.get(parent) ?? []), id]);
+    }
+  }
+  return index;
 }
 
 // Convierte un nodo en mensaje. Devuelve undefined si no es un mensaje de texto

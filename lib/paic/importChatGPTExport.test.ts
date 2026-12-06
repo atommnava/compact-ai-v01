@@ -3,7 +3,11 @@
 // Todos los datos de este archivo son INVENTADOS: imitan la estructura del
 // conversations.json de ChatGPT, nunca el historial de una persona real.
 import { describe, it, expect } from "vitest";
-import { importChatGPTExport } from "@/lib/paic/importChatGPTExport";
+import {
+  chatGPTConversationFiles,
+  importChatGPTExport,
+  importChatGPTExportShards,
+} from "@/lib/paic/importChatGPTExport";
 import { extractMemoriesFromConversation } from "@/lib/paic/extractMemories";
 
 // 2026-11-27T10:00:00.000Z en segundos Unix (ChatGPT usa segundos con decimales).
@@ -94,6 +98,7 @@ describe("importChatGPTExport", () => {
       userMessages: 2,
       assistantMessages: 2,
       skippedMessages: 2, // el mensaje de sistema oculto y el de la herramienta
+      doNotRememberConversations: 0,
     });
     expect(conversations[0].messages[0].timestamp).toBe("2026-11-27T10:01:00.000Z");
   });
@@ -155,6 +160,100 @@ describe("importChatGPTExport", () => {
   it("rechaza archivos que no son JSON o que no contienen una lista", () => {
     expect(() => importChatGPTExport("not json")).toThrow("Invalid JSON format");
     expect(() => importChatGPTExport({ conversations: [] })).toThrow("must contain an array");
+  });
+});
+
+describe("ajustes al formato real (export de diciembre de 2026)", () => {
+  it("no importa conversaciones marcadas como 'no recordar'", () => {
+    const remembered = { ...sampleConversation(), is_do_not_remember: false };
+    const forgotten = {
+      ...sampleConversation(),
+      conversation_id: "conv-private",
+      id: "conv-private",
+      is_do_not_remember: true,
+    };
+    const unknown = { ...sampleConversation(), conversation_id: "conv-null", id: "conv-null", is_do_not_remember: null };
+
+    const { conversations, stats, warnings } = importChatGPTExport([remembered, forgotten, unknown]);
+
+    expect(conversations.map((c) => c.id)).toEqual(["conv-abc", "conv-null"]);
+    expect(stats.doNotRememberConversations).toBe(1);
+    expect(stats.userMessages).toBe(4); // solo cuentan las 2 conversaciones importadas
+    expect(warnings).toEqual([]);
+  });
+
+  it("sin current_node, encuentra la rama aunque los nodos no traigan `children`", () => {
+    const conversation = sampleConversation();
+    // Los exports actuales no incluyen `children`: solo `parent`.
+    for (const node of Object.values(conversation.mapping) as Record<string, unknown>[]) {
+      delete node.children;
+    }
+
+    const { conversations } = importChatGPTExport([{ ...conversation, current_node: undefined }]);
+
+    expect(conversations[0].messages.map((m) => m.id)).toEqual([
+      "msg-u1",
+      "msg-a1",
+      "msg-u2-old",
+      "msg-a2-old",
+    ]);
+  });
+});
+
+describe("exports divididos en varios archivos", () => {
+  it("lee del manifiesto los archivos que forman conversations.json", () => {
+    const manifest = {
+      logical_files: {
+        "conversations.json": { sharded: true, files: ["conversations-000.json", "conversations-001.json"] },
+        "user.json": { sharded: false, files: ["user.json"] },
+      },
+    };
+
+    expect(chatGPTConversationFiles(manifest)).toEqual(["conversations-000.json", "conversations-001.json"]);
+  });
+
+  it("nunca devuelve rutas: descarta nombres que salen de la carpeta del export", () => {
+    const manifest = {
+      logical_files: {
+        "conversations.json": {
+          sharded: true,
+          files: ["../../.ssh/id_rsa.json", "/etc/passwd.json", "sub/dir.json", "..json", "notes.txt", 42, "conversations-000.json"],
+        },
+      },
+    };
+
+    expect(chatGPTConversationFiles(manifest)).toEqual(["conversations-000.json"]);
+  });
+
+  it("sin manifiesto válido, usa conversations.json", () => {
+    expect(chatGPTConversationFiles(undefined)).toEqual(["conversations.json"]);
+    expect(chatGPTConversationFiles({ logical_files: {} })).toEqual(["conversations.json"]);
+    expect(chatGPTConversationFiles({ logical_files: { "conversations.json": { files: ["../x.json"] } } })).toEqual([
+      "conversations.json",
+    ]);
+  });
+
+  it("une las partes, suma las estadísticas y no repite conversaciones", () => {
+    const first = [sampleConversation()];
+    const second = [
+      { ...sampleConversation(), conversation_id: "conv-def", id: "conv-def" },
+      sampleConversation(), // repetida en las dos partes
+      { ...sampleConversation(), conversation_id: "conv-private", id: "conv-private", is_do_not_remember: true },
+    ];
+
+    const { conversations, stats, warnings } = importChatGPTExportShards([JSON.stringify(first), second]);
+
+    expect(conversations.map((c) => c.id)).toEqual(["conv-abc", "conv-def"]);
+    expect(stats).toEqual({
+      conversations: 2,
+      userMessages: 4,
+      assistantMessages: 4,
+      skippedMessages: 4, // 2 por cada conversación importada
+      doNotRememberConversations: 1,
+    });
+    expect(warnings).toEqual([
+      "Part 2: conversation conv-abc was already imported from another part; skipped.",
+    ]);
   });
 });
 
