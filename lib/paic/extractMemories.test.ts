@@ -63,9 +63,21 @@ describe("extractMemories: comportamiento actual", () => {
     expect(candidates.every((c) => c.status === "pending")).toBe(true);
   });
 
-  // Errores conocidos (auditoría del 20 nov 2026). Se convierten en tests reales cuando se arreglen.
-  it.todo("no guarda negaciones como 'I am not a developer'");
-  it.todo("no convierte preguntas como 'Do you work at Google?' en memoria");
+  // Errores de la auditoría del 20 nov 2026, ya resueltos (ver extractMemories.intent.test.ts).
+  it("no guarda negaciones como 'I am not a developer'", () => {
+    const [candidate] = extractMemories({ text: "I am not a developer." }).candidates;
+
+    expect(candidate.shouldPersist).toBe(false);
+  });
+
+  it("no convierte preguntas como 'Do you work at Google?' en memoria", () => {
+    const [question] = extractMemories({ text: "Do you work at Google? I prefer short answers." }).candidates;
+
+    expect(question.category).toBe("other");
+    expect(question.shouldPersist).toBe(false);
+  });
+
+  // Pendiente: es otro tipo de error (confianza de una regla), no de negaciones ni preguntas.
   it.todo("da confianza alta a 'I study IT and programming'");
 });
 

@@ -100,16 +100,26 @@ describe("extractMemories en español", () => {
     expect(preference.reason).toBe("User explicitly describes a preference.");
   });
 
-  it("deja con confianza baja lo que no reconoce", () => {
+  it("deja con confianza baja lo que no reconoce (y aún más baja las preguntas)", () => {
     expect(summary("¿Cómo estás? Hace buen día hoy.")).toEqual([
-      { content: "¿Cómo estás", category: "other", confidence: 0.6, shouldPersist: false },
+      { content: "¿Cómo estás", category: "other", confidence: 0.3, shouldPersist: false },
       { content: "Hace buen día hoy.", category: "other", confidence: 0.6, shouldPersist: false },
     ]);
   });
 
-  // Errores conocidos, igual que en inglés: se arreglarán juntos en los dos idiomas.
-  it.todo("no guarda negaciones como 'No soy desarrollador'");
-  it.todo("no convierte preguntas como '¿Trabajas en Google?' en memoria");
+  // Errores conocidos, ya resueltos en los dos idiomas (ver extractMemories.intent.test.ts).
+  it("no guarda negaciones como 'No soy desarrollador'", () => {
+    const [candidate] = extractMemories({ text: "No soy desarrollador." }).candidates;
+
+    expect(candidate.shouldPersist).toBe(false);
+  });
+
+  it("no convierte preguntas como '¿Trabajas en Google?' en memoria", () => {
+    const [question] = extractMemories({ text: "¿Trabajas en Google? Prefiero respuestas cortas." }).candidates;
+
+    expect(question.category).toBe("other");
+    expect(question.shouldPersist).toBe(false);
+  });
 });
 
 describe("conversación en español de punta a punta", () => {

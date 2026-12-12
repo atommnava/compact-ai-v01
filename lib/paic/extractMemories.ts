@@ -74,14 +74,70 @@ export const MAX_SENTENCE_LENGTH = 300;
 // Medido con un historial real de ChatGPT (30 conversaciones): los candidatos en
 // revisión bajaron de 174 a 78. Se probó también cortar por saltos de línea y
 // empeoró (227): cada texto pegado se volvía decenas de "frases".
-function splitSentences(text: string): string[] {
-  return text
+interface Sentence {
+  text: string;
+  // Terminaba en "?" (aunque el signo se pierda al cortar) o empieza como pregunta.
+  isQuestion: boolean;
+}
+
+function splitSentences(text: string): Sentence[] {
+  // El paréntesis en la expresión conserva el signo que cerraba cada frase:
+  // ["Hola", ".", "¿Trabajas en Google", "?", "Prefiero ejemplos."]
+  const parts = text
     .replace(/```[\s\S]*?(?:```|$)/g, "\n")
     .trim()
-    .split(/[.!?]\s+/)
-    .map((sentence) => sentence.trim())
-    .filter((sentence) => sentence && sentence.length <= MAX_SENTENCE_LENGTH && !looksLikeCode(sentence));
+    .split(/([.!?])\s+/);
+
+  const sentences: Sentence[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const sentence = parts[i].trim();
+    const closingMark = parts[i + 1];
+    if (!sentence || sentence.length > MAX_SENTENCE_LENGTH || looksLikeCode(sentence)) {
+      continue;
+    }
+    sentences.push({
+      text: sentence,
+      isQuestion: closingMark === "?" || sentence.endsWith("?") || startsLikeQuestion(sentence),
+    });
+  }
+  return sentences;
 }
+
+// --- Preguntas y negaciones ---
+//
+// Fue el error más común al revisar un historial real (28 de 81 candidatos
+// rechazados): "¿Trabajas en Google?" o "No soy desarrollador" contienen palabras
+// de las reglas, pero no describen a la persona.
+
+// Preguntas sin signo "?": "¿…", "Can you…", "Cómo hago…".
+// En español solo cuentan los interrogativos CON acento ("Cuándo…?"), porque
+// "Cuando termine el MVP…" es una afirmación.
+function startsLikeQuestion(sentence: string): boolean {
+  const lower = sentence.toLowerCase();
+  return (
+    lower.startsWith("¿") ||
+    /^(do|does|did|can|could|would|will|should|are|is)\s+(you|i|we|it|this|that|there)\b/.test(lower) ||
+    /^(qué|cómo|cuál|cuáles|dónde|cuándo|quién|quiénes|por qué|cuánto|cuánta|cuántos|cuántas|puedes|podrías|me puedes|me ayudas)(?=\s|$)/.test(lower)
+  );
+}
+
+// "No soy…", "Ya no trabajo…", "Nunca…" / "I am not…", "I don't…", "never", "no longer".
+// En inglés no cuenta un "No," suelto al inicio ("No, I am a developer").
+function hasNegation(sentence: string, language: SentenceLanguage): boolean {
+  const lower = sentence.toLowerCase();
+  if (language === "es") {
+    return /\b(no|nunca|jamas|tampoco)\b/.test(stripAccents(lower));
+  }
+  return /\b(not|never)\b|n't\b|\bno longer\b/.test(lower);
+}
+
+const QUESTION: Classification = {
+  category: "other",
+  confidence: 0.3,
+  reason: "Question, not a statement about the user.",
+};
+const NEGATION_CONFIDENCE = 0.5;
+const NEGATION_REASON = "Negated statement: it may not describe the user.";
 
 // Señales claras de código: llaves, flechas =>, etiquetas HTML, un ";" al final
 // de la línea o una palabra clave de programación al inicio.
@@ -94,7 +150,7 @@ export function looksLikeCode(line: string): boolean {
 }
 
 function buildCandidate(
-  sentence: string,
+  sentence: Sentence,
   id: string,
   source: CandidateSource
 ): MemoryCandidate {
@@ -104,7 +160,7 @@ function buildCandidate(
     id,
     sourceConversationId: source.conversationId,
     sourceMessageId: source.messageId,
-    content: sentence,
+    content: sentence.text,
     category,
     confidence,
     reason,
@@ -120,11 +176,25 @@ interface Classification {
 }
 
 // Cada frase se clasifica con las reglas de su idioma.
-function classify(sentence: string): Classification {
-  if (detectLanguage(sentence) === "es") {
-    return classifySpanish(sentence);
+//  - Una pregunta nunca es una memoria.
+//  - Una negación baja la confianza (queda descartada), salvo en las
+//    preferencias: "No me gustan las respuestas largas" sí es una memoria útil.
+function classify(sentence: Sentence): Classification {
+  if (sentence.isQuestion) {
+    return QUESTION;
   }
-  // Inglés: las reglas originales, sin cambios (las protegen los tests de §12.3).
+
+  const language = detectLanguage(sentence.text);
+  const base = language === "es" ? classifySpanish(sentence.text) : classifyEnglish(sentence.text);
+
+  if (base.category !== "preference" && hasNegation(sentence.text, language)) {
+    return { ...base, confidence: NEGATION_CONFIDENCE, reason: NEGATION_REASON };
+  }
+  return base;
+}
+
+// Inglés: las reglas originales, sin cambios (las protegen los tests de §12.3).
+function classifyEnglish(sentence: string): Classification {
   const category = detectCategory(sentence);
   return {
     category,
