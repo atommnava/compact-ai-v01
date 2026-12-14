@@ -9,6 +9,8 @@ export interface ExtractedMemoryInput {
 
 export interface ExtractedMemoryResult {
   candidates: MemoryCandidate[];
+  // Cuántas frases quitó cada filtro de ruido antes de clasificar.
+  discarded: DiscardCounts;
 }
 
 // Valor provisional cuando el texto no viene de una conversación real.
@@ -24,14 +26,15 @@ interface CandidateSource {
 export function extractMemories(
   input: ExtractedMemoryInput
 ): ExtractedMemoryResult {
-  const candidates = splitSentences(input.text).map((sentence, index) =>
+  const discarded = emptyDiscardCounts();
+  const candidates = splitSentences(input.text, discarded).map((sentence, index) =>
     buildCandidate(sentence, `candidate-${index + 1}`, {
       conversationId: UNKNOWN_CONVERSATION_ID,
       messageId: `unknown-message-${index + 1}`,
     })
   );
 
-  return { candidates };
+  return { candidates, discarded };
 }
 
 // Extrae candidatos de una conversación con roles.
@@ -41,13 +44,14 @@ export function extractMemoriesFromConversation(
   conversation: Conversation
 ): ExtractedMemoryResult {
   const candidates: MemoryCandidate[] = [];
+  const discarded = emptyDiscardCounts();
 
   for (const message of conversation.messages) {
     if (message.role !== "user") {
       continue;
     }
 
-    for (const sentence of splitSentences(message.content)) {
+    for (const sentence of splitSentences(message.content, discarded)) {
       candidates.push(
         buildCandidate(sentence, `candidate-${candidates.length + 1}`, {
           conversationId: conversation.id,
@@ -57,7 +61,7 @@ export function extractMemoriesFromConversation(
     }
   }
 
-  return { candidates };
+  return { candidates, discarded };
 }
 
 // Una declaración personal ("Me llamo Ana", "Prefiero ejemplos") es corta.
@@ -65,34 +69,70 @@ export function extractMemoriesFromConversation(
 // un documento) y no una frase sobre la persona.
 export const MAX_SENTENCE_LENGTH = 300;
 
-// Divide el texto en frases candidatas, quitando lo que no es lenguaje de la
-// persona:
-//   1. Los bloques de código ``` … ``` se quitan enteros.
-//   2. Se corta en . ! ?
-//   3. Se descartan las "frases" demasiado largas y las que parecen código.
+// --- Cadena de filtros de ruido ---
+//
+// Una lista ordenada de filtros con nombre. Cada frase pasa por ellos en orden y
+// el PRIMERO que coincide la descarta (los más baratos van primero). Así:
+//   - cada descarte tiene un motivo que se puede mostrar ("parece código"),
+//   - se cuenta cuánto quita cada filtro (para medir si un filtro sirve),
+//   - añadir un filtro nuevo es añadir un elemento a la lista.
 //
 // Medido con un historial real de ChatGPT (30 conversaciones): los candidatos en
 // revisión bajaron de 174 a 78. Se probó también cortar por saltos de línea y
 // empeoró (227): cada texto pegado se volvía decenas de "frases".
+
+// "code_block" no está en la cadena: los bloques ``` … ``` se quitan enteros
+// antes de cortar en frases, y solo se cuentan.
+export type NoiseFilterId = "code_block" | "too_long" | "code";
+export type DiscardCounts = Record<NoiseFilterId, number>;
+
+export interface NoiseFilter {
+  id: Exclude<NoiseFilterId, "code_block">;
+  test: (sentence: string) => boolean;
+}
+
+export const NOISE_FILTERS: readonly NoiseFilter[] = [
+  { id: "too_long", test: (sentence) => sentence.length > MAX_SENTENCE_LENGTH },
+  { id: "code", test: (sentence) => looksLikeCode(sentence) },
+];
+
+// Descripción legible de cada motivo de descarte.
+export const NOISE_FILTER_LABELS: Record<NoiseFilterId, string> = {
+  code_block: "Bloques de código (```)",
+  too_long: `Frases de más de ${MAX_SENTENCE_LENGTH} caracteres (texto pegado)`,
+  code: "Frases que parecen código",
+};
+
+export function emptyDiscardCounts(): DiscardCounts {
+  return { code_block: 0, too_long: 0, code: 0 };
+}
+
 interface Sentence {
   text: string;
   // Terminaba en "?" (aunque el signo se pierda al cortar) o empieza como pregunta.
   isQuestion: boolean;
 }
 
-function splitSentences(text: string): Sentence[] {
+// Divide el texto en frases candidatas y quita el ruido, anotando en `discarded`
+// qué filtro quitó cada frase.
+function splitSentences(text: string, discarded: DiscardCounts): Sentence[] {
+  const CODE_BLOCK = /```[\s\S]*?(?:```|$)/g;
+  discarded.code_block += text.match(CODE_BLOCK)?.length ?? 0;
+
   // El paréntesis en la expresión conserva el signo que cerraba cada frase:
   // ["Hola", ".", "¿Trabajas en Google", "?", "Prefiero ejemplos."]
-  const parts = text
-    .replace(/```[\s\S]*?(?:```|$)/g, "\n")
-    .trim()
-    .split(/([.!?])\s+/);
+  const parts = text.replace(CODE_BLOCK, "\n").trim().split(/([.!?])\s+/);
 
   const sentences: Sentence[] = [];
   for (let i = 0; i < parts.length; i += 2) {
     const sentence = parts[i].trim();
     const closingMark = parts[i + 1];
-    if (!sentence || sentence.length > MAX_SENTENCE_LENGTH || looksLikeCode(sentence)) {
+    if (!sentence) {
+      continue;
+    }
+    const filter = NOISE_FILTERS.find(({ test }) => test(sentence));
+    if (filter) {
+      discarded[filter.id]++;
       continue;
     }
     sentences.push({
@@ -131,13 +171,37 @@ function hasNegation(sentence: string, language: SentenceLanguage): boolean {
   return /\b(not|never)\b|n't\b|\bno longer\b/.test(lower);
 }
 
+// Quejas sobre algo que falla: "no funciona", "no compila", "no entiendo",
+// "it doesn't work", "this is not loading". Son la mayoría de las negaciones en un
+// historial real (medido: 48 de 359) y nunca describen a la persona.
+// Ojo: "I'm not working on that project" NO es queja (habla de la persona).
+function isComplaint(sentence: string, language: SentenceLanguage): boolean {
+  const lower = sentence.toLowerCase();
+  if (language === "es") {
+    return /\bno (me |te |se |le |lo |la )?(funciona|funcionan|compila|sirve|sirven|carga|cargan|sale|salen|aparece|aparecen|jala|corre|muestra|entiendo|entendi|se ve)\b/.test(
+      stripAccents(lower)
+    );
+  }
+  return (
+    /\b(doesn't|does not|isn't|is not|won't|wont|didn't|did not|can't|cannot)\s+(work|load|compile|run|render|show|display|build|start)/.test(lower) ||
+    /\b(it|this|that)('s| is)? not (working|loading|compiling|rendering|showing)\b/.test(lower) ||
+    /\b(don't|do not) (understand|get it)\b/.test(lower)
+  );
+}
+
 const QUESTION: Classification = {
   category: "other",
   confidence: 0.3,
   reason: "Question, not a statement about the user.",
 };
+// Negación sin tema reconocible, o queja: se descarta.
 const NEGATION_CONFIDENCE = 0.5;
 const NEGATION_REASON = "Negated statement: it may not describe the user.";
+// Negación sobre la persona ("Ya no trabajo en Google", "No soy desarrollador"):
+// es información valiosa (puede reemplazar una memoria vieja), así que va a
+// revisión, con un motivo que pide leerla con cuidado.
+const NEGATIVE_SELF_CONFIDENCE = 0.75;
+const NEGATIVE_SELF_REASON = "Negative statement about the user: check its meaning before approving.";
 
 // Señales claras de código: llaves, flechas =>, etiquetas HTML, un ";" al final
 // de la línea o una palabra clave de programación al inicio.
@@ -177,8 +241,11 @@ interface Classification {
 
 // Cada frase se clasifica con las reglas de su idioma.
 //  - Una pregunta nunca es una memoria.
-//  - Una negación baja la confianza (queda descartada), salvo en las
-//    preferencias: "No me gustan las respuestas largas" sí es una memoria útil.
+//  - Negaciones:
+//      · preferencias negativas ("No me gustan las respuestas largas") → sin cambios;
+//      · quejas ("no funciona") o negaciones sin tema reconocible → descartadas;
+//      · negaciones sobre la persona ("Ya no trabajo en Google") → a revisión,
+//        con menos confianza y un motivo que pide leerlas con cuidado.
 function classify(sentence: Sentence): Classification {
   if (sentence.isQuestion) {
     return QUESTION;
@@ -187,10 +254,13 @@ function classify(sentence: Sentence): Classification {
   const language = detectLanguage(sentence.text);
   const base = language === "es" ? classifySpanish(sentence.text) : classifyEnglish(sentence.text);
 
-  if (base.category !== "preference" && hasNegation(sentence.text, language)) {
+  if (base.category === "preference" || !hasNegation(sentence.text, language)) {
+    return base;
+  }
+  if (base.category === "other" || isComplaint(sentence.text, language)) {
     return { ...base, confidence: NEGATION_CONFIDENCE, reason: NEGATION_REASON };
   }
-  return base;
+  return { ...base, confidence: NEGATIVE_SELF_CONFIDENCE, reason: NEGATIVE_SELF_REASON };
 }
 
 // Inglés: las reglas originales, sin cambios (las protegen los tests de §12.3).

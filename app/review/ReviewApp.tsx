@@ -21,6 +21,7 @@ import {
   type ReviewQueue,
 } from "@/lib/paic/reviewQueue";
 import { createSampleChatGPTExport } from "@/lib/paic/sampleChatGPTExport";
+import { NOISE_FILTER_LABELS, type NoiseFilterId } from "@/lib/paic/extractMemories";
 
 type Filter = "pending" | "approved" | "rejected" | "all";
 
@@ -58,7 +59,11 @@ const REASON_LABELS: Record<string, string> = {
   "User explicitly describes a preference.": "Expresas una preferencia.",
   "User explicitly describes a goal or intention.": "Expresas una meta o intención.",
   "User explicitly describes a skill.": "Describes una habilidad.",
+  "Negative statement about the user: check its meaning before approving.":
+    "Es una negación sobre ti: léela con cuidado antes de aprobar.",
 };
+
+const NEGATIVE_SELF_REASON = "Negative statement about the user: check its meaning before approving.";
 
 const FILTERS: { value: Filter; label: string }[] = [
   { value: "pending", label: "Pendientes" },
@@ -199,6 +204,19 @@ export default function ReviewApp() {
             {loaded.warnings.length > 0 && ` · ${loaded.warnings.length} aviso(s) al importar`}
           </p>
 
+          <details className="mb-6 rounded-xl border border-zinc-200 p-4 text-sm dark:border-zinc-800">
+            <summary className="cursor-pointer font-medium">¿Qué descartó PAIC por su cuenta y por qué?</summary>
+            <ul className="mt-3 space-y-1 text-zinc-600 dark:text-zinc-400">
+              {(Object.keys(NOISE_FILTER_LABELS) as NoiseFilterId[]).map((id) => (
+                <DiscardRow key={id} label={NOISE_FILTER_LABELS[id]} value={loaded.queue.discarded[id]} />
+              ))}
+              <DiscardRow label="Preguntas" value={loaded.queue.autoRejectedByReason.question} />
+              <DiscardRow label="Quejas o negaciones sin tema (“no funciona”, “no sé”)" value={loaded.queue.autoRejectedByReason.negation} />
+              <DiscardRow label="Frases sin un tema reconocible" value={loaded.queue.autoRejectedByReason.lowConfidence} />
+              <DiscardRow label="Frases repetidas (se muestran una sola vez)" value={loaded.queue.duplicatesMerged} />
+            </ul>
+          </details>
+
           <section className="mb-4">
             <div className="mb-2 flex justify-between text-sm">
               <span>
@@ -288,6 +306,15 @@ export default function ReviewApp() {
   );
 }
 
+function DiscardRow({ label, value }: { label: string; value: number }) {
+  return (
+    <li className="flex justify-between gap-4">
+      <span>{label}</span>
+      <span className="tabular-nums">{value}</span>
+    </li>
+  );
+}
+
 function Stat({ label, value }: { label: string; value: number }) {
   return (
     <div className="rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
@@ -326,7 +353,20 @@ function ItemCard({
         <span className="text-zinc-500" title="Señal heurística de las reglas, no una probabilidad de que sea verdad.">
           confianza {candidate.confidence.toFixed(2)}
         </span>
-        <span className="text-zinc-500">· {REASON_LABELS[candidate.reason] ?? candidate.reason}</span>
+        <span
+          className={
+            candidate.reason === NEGATIVE_SELF_REASON
+              ? "rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 dark:bg-amber-900/40 dark:text-amber-200"
+              : "text-zinc-500"
+          }
+        >
+          {REASON_LABELS[candidate.reason] ?? candidate.reason}
+        </span>
+        {item.occurrences > 1 && (
+          <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+            se repite {item.occurrences} veces
+          </span>
+        )}
       </div>
 
       <p className="mt-2 text-base">“{candidate.content}”</p>

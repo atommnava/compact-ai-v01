@@ -9,7 +9,7 @@ import type { Conversation } from "@/lib/paic/conversation";
 
 describe("extractMemories: comportamiento actual", () => {
   it("devuelve una lista vacía si el texto está vacío", () => {
-    expect(extractMemories({ text: "   " })).toEqual({ candidates: [] });
+    expect(extractMemories({ text: "   " }).candidates).toEqual([]);
   });
 
   it("reproduce la salida registrada en el documento maestro (§12.3)", () => {
@@ -64,10 +64,11 @@ describe("extractMemories: comportamiento actual", () => {
   });
 
   // Errores de la auditoría del 20 nov 2026, ya resueltos (ver extractMemories.intent.test.ts).
-  it("no guarda negaciones como 'I am not a developer'", () => {
+  it("no toma 'I am not a developer' como afirmación: la manda a revisión con un aviso", () => {
     const [candidate] = extractMemories({ text: "I am not a developer." }).candidates;
 
-    expect(candidate.shouldPersist).toBe(false);
+    expect(candidate.confidence).toBe(0.75);
+    expect(candidate.reason).toBe("Negative statement about the user: check its meaning before approving.");
   });
 
   it("no convierte preguntas como 'Do you work at Google?' en memoria", () => {
@@ -136,6 +137,6 @@ describe("extractMemoriesFromConversation", () => {
       messages: [{ id: "a1", role: "assistant", content: "I am fine, thank you!", timestamp }],
     };
 
-    expect(extractMemoriesFromConversation(soloAsistente)).toEqual({ candidates: [] });
+    expect(extractMemoriesFromConversation(soloAsistente).candidates).toEqual([]);
   });
 });

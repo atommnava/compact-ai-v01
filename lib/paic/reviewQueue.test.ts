@@ -9,6 +9,7 @@ import {
 import { importChatGPTExport } from "@/lib/paic/importChatGPTExport";
 import { createSampleChatGPTExport } from "@/lib/paic/sampleChatGPTExport";
 import { validatePAM } from "@/lib/paic/pamSchemaValidator";
+import type { Conversation } from "@/lib/paic/conversation";
 
 const NOW = "2026-12-05T12:00:00.000Z";
 
@@ -60,6 +61,39 @@ describe("buildReviewQueue", () => {
     const keys = sampleQueue().items.map((item) => item.key);
 
     expect(new Set(keys).size).toBe(keys.length);
+  });
+});
+
+describe("buildReviewQueue: repetidos y motivos de descarte", () => {
+  it("explica por qué se descartó cada cosa", () => {
+    const queue = sampleQueue();
+
+    // "Hola" no tiene tema; "Mira mi código: … ¿Qué opinas?" termina en pregunta.
+    expect(queue.autoRejectedByReason).toEqual({ question: 1, negation: 0, lowConfidence: 1 });
+    expect(queue.discarded).toEqual({ code_block: 1, too_long: 0, code: 0 });
+    expect(queue.duplicatesMerged).toBe(0);
+  });
+
+  it("muestra una sola vez una frase repetida en varios mensajes", () => {
+    const timestamp = "2026-12-14T00:00:00.000Z";
+    const conversation = (id: string, text: string): Conversation => ({
+      id,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      messages: [{ id: `${id}-m1`, role: "user", content: text, timestamp }],
+    });
+
+    const queue = buildReviewQueue([
+      conversation("c1", "Estoy construyendo una app de idiomas."),
+      conversation("c2", "  estoy construyendo   una APP de idiomas."),
+      conversation("c3", "Estoy construyendo una app de idiomas. Prefiero ejemplos."),
+    ]);
+
+    expect(queue.items.map((item) => [item.candidate.content, item.occurrences, item.key])).toEqual([
+      ["Estoy construyendo una app de idiomas.", 3, "c1:candidate-1"],
+      ["Prefiero ejemplos.", 1, "c3:candidate-2"],
+    ]);
+    expect(queue.duplicatesMerged).toBe(2);
   });
 });
 

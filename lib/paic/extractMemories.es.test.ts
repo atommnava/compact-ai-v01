@@ -108,10 +108,11 @@ describe("extractMemories en español", () => {
   });
 
   // Errores conocidos, ya resueltos en los dos idiomas (ver extractMemories.intent.test.ts).
-  it("no guarda negaciones como 'No soy desarrollador'", () => {
+  it("no toma 'No soy desarrollador' como afirmación: la manda a revisión con un aviso", () => {
     const [candidate] = extractMemories({ text: "No soy desarrollador." }).candidates;
 
-    expect(candidate.shouldPersist).toBe(false);
+    expect(candidate.confidence).toBe(0.75);
+    expect(candidate.reason).toBe("Negative statement about the user: check its meaning before approving.");
   });
 
   it("no convierte preguntas como '¿Trabajas en Google?' en memoria", () => {

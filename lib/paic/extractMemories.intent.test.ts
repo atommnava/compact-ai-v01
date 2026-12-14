@@ -18,6 +18,7 @@ function classify(text: string) {
 
 const QUESTION = "Question, not a statement about the user.";
 const NEGATION = "Negated statement: it may not describe the user.";
+const NEGATIVE_SELF = "Negative statement about the user: check its meaning before approving.";
 
 describe("preguntas", () => {
   it("con signos de interrogación, en los dos idiomas", () => {
@@ -66,7 +67,10 @@ describe("preguntas", () => {
 });
 
 describe("negaciones", () => {
-  it("bajan la confianza y quedan descartadas, en los dos idiomas", () => {
+  // Regla menos estricta (después de revisar un historial real): una negación
+  // sobre la persona es información útil ("Ya no trabajo en Google" puede
+  // reemplazar una memoria vieja), así que va a revisión, con aviso.
+  it("las negaciones sobre la persona van a revisión, con menos confianza y un aviso", () => {
     for (const text of [
       "I am not a developer.",
       "I'm not working on that project anymore.",
@@ -76,10 +80,31 @@ describe("negaciones", () => {
       "Nunca quise crear una startup.",
     ]) {
       const result = classify(text);
+      expect(result.shouldPersist, text).toBe(true);
+      expect(result.confidence, text).toBe(0.75);
+      expect(result.reason, text).toBe(NEGATIVE_SELF);
+    }
+  });
+
+  it("las quejas sobre algo que falla se descartan, aunque mencionen un proyecto", () => {
+    for (const text of [
+      "No funciona mi proyecto.",
+      "No me sale el proyecto de React.",
+      "No entiendo el proyecto.",
+      "It doesn't work in my startup project.",
+      "This is not loading in my project.",
+      "I don't understand my project.",
+    ]) {
+      const result = classify(text);
       expect(result.shouldPersist, text).toBe(false);
       expect(result.confidence, text).toBe(0.5);
       expect(result.reason, text).toBe(NEGATION);
     }
+  });
+
+  it("las negaciones sin tema reconocible se descartan", () => {
+    expect(classify("No sé.")).toMatchObject({ category: "other", shouldPersist: false, reason: NEGATION });
+    expect(classify("Not really.")).toMatchObject({ category: "other", shouldPersist: false, reason: NEGATION });
   });
 
   it("conservan la categoría, para que se entienda de qué trataba la frase", () => {

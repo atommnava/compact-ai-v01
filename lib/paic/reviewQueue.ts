@@ -3,7 +3,12 @@
 import type { Conversation } from "@/lib/paic/conversation";
 import type { MemoryCandidate } from "@/lib/paic/memoryCandidate";
 import type { PAICProvider } from "@/types/paic";
-import { extractMemoriesFromConversation } from "@/lib/paic/extractMemories";
+import {
+  emptyDiscardCounts,
+  extractMemoriesFromConversation,
+  type DiscardCounts,
+} from "@/lib/paic/extractMemories";
+import { normalizeContent } from "@/lib/paic/normalizeContent";
 import { evaluateMemoryCandidates } from "@/lib/paic/evaluateMemoryCandidates";
 import { approveCandidate } from "@/lib/paic/reviewCandidate";
 import { persistApprovedCandidates, type SkippedCandidate } from "@/lib/paic/persistApprovedCandidates";
@@ -22,19 +27,33 @@ export interface ReviewItem {
   // Único en toda la cola: los ids de candidato solo son únicos por conversación.
   key: string;
   candidate: MemoryCandidate;
-  // "Con pruebas": de dónde sale el candidato.
+  // "Con pruebas": de dónde sale el candidato (su primera aparición).
   conversationTitle?: string;
   conversationDate: string;
   messageText: string;
   messageDate: string;
+  // Cuántas veces aparece la misma frase en el historial. Se muestra una vez.
+  occurrences: number;
+}
+
+// Por qué el evaluador descartó solo un candidato.
+export interface AutoRejectedByReason {
+  question: number;
+  negation: number;
+  lowConfidence: number;
 }
 
 export interface ReviewQueue {
-  // Solo los candidatos que el evaluador dejó en "review".
+  // Solo los candidatos que el evaluador dejó en "review", sin repetidos.
   items: ReviewItem[];
   totalCandidates: number;
   // Descartados automáticamente por el evaluador (confianza baja).
   autoRejected: number;
+  autoRejectedByReason: AutoRejectedByReason;
+  // Frases que ni siquiera llegaron a ser candidatas (código, texto pegado…).
+  discarded: DiscardCounts;
+  // Candidatos repetidos que se juntaron con su primera aparición.
+  duplicatesMerged: number;
 }
 
 export type ReviewDecision = "approved" | "rejected";
@@ -43,37 +62,66 @@ export type ReviewDecisions = Record<string, ReviewDecision>;
 
 export function buildReviewQueue(conversations: Conversation[]): ReviewQueue {
   const items: ReviewItem[] = [];
+  // Contenido normalizado (PAM §6) → su item en la cola. Si la misma frase
+  // aparece en varios mensajes, se revisa UNA vez (búsqueda O(1) por frase).
+  const byContent = new Map<string, ReviewItem>();
+  const discarded = emptyDiscardCounts();
+  const autoRejectedByReason: AutoRejectedByReason = { question: 0, negation: 0, lowConfidence: 0 };
   let totalCandidates = 0;
   let autoRejected = 0;
+  let duplicatesMerged = 0;
 
   for (const conversation of conversations) {
     const messages = new Map(conversation.messages.map((message) => [message.id, message]));
-    const evaluated = evaluateMemoryCandidates(
-      extractMemoriesFromConversation(conversation).candidates
-    );
+    const extraction = extractMemoriesFromConversation(conversation);
+    for (const id of Object.keys(discarded) as (keyof DiscardCounts)[]) {
+      discarded[id] += extraction.discarded[id];
+    }
+    const evaluated = evaluateMemoryCandidates(extraction.candidates);
     totalCandidates += evaluated.length;
 
     for (const candidate of evaluated) {
       if (candidate.status === "rejected") {
         autoRejected++;
+        autoRejectedByReason[rejectionReason(candidate)]++;
         continue;
       }
       if (candidate.status !== "review") {
         continue;
       }
+
+      // Sin la puntuación final: la última frase de un mensaje conserva su punto
+      // y las demás no, pero son la misma frase.
+      const contentKey = normalizeContent(candidate.content).replace(/[.!?]+$/, "");
+      const existing = byContent.get(contentKey);
+      if (existing) {
+        existing.occurrences++;
+        duplicatesMerged++;
+        continue;
+      }
+
       const message = messages.get(candidate.sourceMessageId);
-      items.push({
+      const item: ReviewItem = {
         key: `${conversation.id}:${candidate.id}`,
         candidate,
         ...(conversation.title && { conversationTitle: conversation.title }),
         conversationDate: conversation.createdAt,
         messageText: message?.content ?? "",
         messageDate: message?.timestamp ?? conversation.createdAt,
-      });
+        occurrences: 1,
+      };
+      byContent.set(contentKey, item);
+      items.push(item);
     }
   }
 
-  return { items, totalCandidates, autoRejected };
+  return { items, totalCandidates, autoRejected, autoRejectedByReason, discarded, duplicatesMerged };
+}
+
+function rejectionReason(candidate: MemoryCandidate): keyof AutoRejectedByReason {
+  if (candidate.reason.startsWith("Question")) return "question";
+  if (candidate.reason.startsWith("Negated")) return "negation";
+  return "lowConfidence";
 }
 
 export interface ReviewProgress {

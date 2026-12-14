@@ -86,3 +86,29 @@ describe("looksLikeCode", () => {
     }
   });
 });
+
+describe("cadena de filtros: cuenta cuánto descarta cada uno", () => {
+  it("anota el motivo de cada frase descartada", () => {
+    const pasted = `Este proyecto ${"incluye muchos detalles técnicos ".repeat(12)}`;
+    const text = [
+      "Me llamo Ana.",
+      "```js\nconst a = 1;\n```",
+      `${pasted}.`,
+      "import React from 'react'.",
+      "Prefiero ejemplos.",
+    ].join(" ");
+
+    const { candidates, discarded } = extractMemories({ text });
+
+    expect(candidates.map((c) => c.content)).toEqual(["Me llamo Ana", "Prefiero ejemplos."]);
+    expect(discarded).toEqual({ code_block: 1, too_long: 1, code: 1 });
+  });
+
+  it("sin ruido, todos los contadores quedan en cero", () => {
+    expect(extractMemories({ text: "Me llamo Ana. Prefiero ejemplos." }).discarded).toEqual({
+      code_block: 0,
+      too_long: 0,
+      code: 0,
+    });
+  });
+});
